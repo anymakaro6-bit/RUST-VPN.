@@ -1,0 +1,11 @@
+[package]
+name = "rust-vpn-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared Rust logic for RUST VPN Android client"
+license = "MIT"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
