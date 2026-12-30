@@ -9,8 +9,9 @@ Android VPN-клиент с русским интерфейсом. UI — Kotlin
 - [x] Импорт одиночных ссылок и текстовых подписок с Base64-декодированием.
 - [x] Распознавание VLESS, VMess, Trojan, Shadowsocks, Hysteria 2, TUIC и WireGuard ссылок.
 - [x] Локальное сохранение импортированных профилей.
-- [x] VLESS URI преобразуется в sing-box JSON: TLS, Reality, uTLS fingerprint, WebSocket, gRPC и HTTP Upgrade.
-- [x] Реализован Android `PlatformInterface`: TUN fd, маршруты, DNS, списки приложений, защита сокетов через `VpnService.protect()`, сетевой интерфейс и мониторинг смены сети.
+- [x] VLESS URI преобразуется в sing-box JSON: TLS, Reality, uTLS fingerprint, ALPN, WebSocket, gRPC, HTTP и HTTP Upgrade; конфигурация проверяется `Libbox.checkConfig` до запуска.
+- [x] Для DNS задан отдельный DoT-сервер через прямой outbound, чтобы не зависеть от `/etc/resolv.conf` Android.
+- [x] Реализован Android `PlatformInterface`: TUN fd, маршруты и исключения маршрутов, DNS, списки приложений, защита сокетов через `VpnService.protect()`, обнаружение физических интерфейсов и мониторинг смены сети.
 - [x] Реализован запуск и остановка `CommandServer`, foreground notification и системный запрос разрешения VPN.
 
 ## Ограничения текущего этапа
