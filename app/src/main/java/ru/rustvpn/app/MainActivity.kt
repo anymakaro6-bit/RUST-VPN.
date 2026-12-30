@@ -3,6 +3,8 @@ package ru.rustvpn.app
 import android.os.Bundle
 import android.app.Activity
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.net.VpnService
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -66,6 +68,23 @@ private fun RustVpnScreen() {
     var selectedId by remember { mutableStateOf(profiles.firstOrNull()?.id) }
     var pendingConfig by remember { mutableStateOf<String?>(null) }
     var connectionMessage by remember { mutableStateOf("Выбери VLESS-сервер для подключения") }
+    var vpnStatus by remember { mutableStateOf("VPN отключён") }
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context?, intent: Intent?) {
+                if (intent?.action == RustVpnService.ACTION_STATE_CHANGED) {
+                    vpnStatus = intent.getStringExtra(RustVpnService.EXTRA_STATE_MESSAGE) ?: "Статус VPN изменён"
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(RustVpnService.ACTION_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -119,8 +138,10 @@ private fun RustVpnScreen() {
                                 modifier = Modifier.padding(28.dp), tint = Accent)
                         }
                         Spacer(Modifier.height(16.dp))
+                        Text(vpnStatus, color = Color.White, style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(6.dp))
                         Text(connectionMessage,
-                            color = Color(0xFFADB8CC), style = MaterialTheme.typography.bodyMedium)
+                            color = Color(0xFFADB8CC), style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.height(18.dp))
                         Button(
                             onClick = {
