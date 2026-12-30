@@ -44,6 +44,9 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val ACTION_START = "ru.rustvpn.app.action.START"
         const val ACTION_STOP = "ru.rustvpn.app.action.STOP"
         const val EXTRA_CONFIG = "ru.rustvpn.app.extra.CONFIG"
+        const val ACTION_STATE_CHANGED = "ru.rustvpn.app.action.STATE_CHANGED"
+        const val EXTRA_CONNECTED = "ru.rustvpn.app.extra.CONNECTED"
+        const val EXTRA_STATE_MESSAGE = "ru.rustvpn.app.extra.STATE_MESSAGE"
         private const val CHANNEL_ID = "rust_vpn"
         private const val NOTIFICATION_ID = 7101
         private const val TAG = "RustVpnService"
@@ -71,12 +74,19 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     runCatching { startEngine(config) }
                         .onFailure {
                             Log.e(TAG, "sing-box start failed", it)
-                            stopEngine()
+                            stopEngine(it.message ?: "Не удалось запустить VPN")
                         }
                 }.start()
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun publishState(connected: Boolean, message: String) {
+        sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName).apply {
+            putExtra(EXTRA_CONNECTED, connected)
+            putExtra(EXTRA_STATE_MESSAGE, message)
+        })
     }
 
     private fun startForegroundCompat() {
@@ -116,6 +126,7 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
             server.startOrReloadService(config, override)
             Log.i(TAG, "sing-box service started")
+            publishState(true, "VPN подключён")
         } catch (error: Throwable) {
             runCatching { server.closeService() }
             runCatching { server.close() }
@@ -125,7 +136,7 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     @Synchronized
-    private fun stopEngine() {
+    private fun stopEngine(message: String = "VPN отключён") {
         if (stopping) return
         stopping = true
         stopInterfaceMonitor()
@@ -138,6 +149,7 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         runCatching { tunnel?.close() }
         tunnel = null
         stopForeground(STOP_FOREGROUND_REMOVE)
+        publishState(false, message)
         stopSelf()
     }
 
