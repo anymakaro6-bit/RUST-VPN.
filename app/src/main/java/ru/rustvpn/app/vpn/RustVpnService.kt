@@ -4,32 +4,40 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import android.util.Log
-import io.nekohasekai.libbox.AutoRedirectHandlerRef
-import io.nekohasekai.libbox.AutoRedirectSession
 import io.nekohasekai.libbox.BridgeOptions
 import io.nekohasekai.libbox.BridgeSession
 import io.nekohasekai.libbox.CommandServer
 import io.nekohasekai.libbox.CommandServerHandler
 import io.nekohasekai.libbox.ConnectionOwner
-import io.nekohasekai.libbox.DNSModeDisabled
-import io.nekohasekai.libbox.InterfaceUpdateListenerRef
+import io.nekohasekai.libbox.InterfaceUpdateListener
+import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.LocalDNSTransport
-import io.nekohasekai.libbox.NeighborUpdateListenerRef
-import io.nekohasekai.libbox.NetworkInterface
+import io.nekohasekai.libbox.NeighborUpdateListener
+import io.nekohasekai.libbox.NetworkInterface as BoxNetworkInterface
+import io.nekohasekai.libbox.NetworkInterfaceIterator
 import io.nekohasekai.libbox.Notification as BoxNotification
 import io.nekohasekai.libbox.OverrideOptions
 import io.nekohasekai.libbox.PlatformInterface
 import io.nekohasekai.libbox.PlatformUser
+import io.nekohasekai.libbox.RoutePrefixIterator
 import io.nekohasekai.libbox.ShellSession
+import io.nekohasekai.libbox.StringIterator
 import io.nekohasekai.libbox.SystemProxyStatus
 import io.nekohasekai.libbox.TunOptions
 import io.nekohasekai.libbox.WIFIState
-import io.nekohasekai.libbox.newCommandServer
+import java.net.InetSocketAddress
+import java.net.NetworkInterface as JavaNetworkInterface
 
 class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     companion object {
@@ -41,8 +49,11 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val TAG = "RustVpnService"
     }
 
+    private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private var tunnel: ParcelFileDescriptor? = null
     private var commandServer: CommandServer? = null
+    private var interfaceListener: InterfaceUpdateListener? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var stopping = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -94,14 +105,20 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun startEngine(config: String) {
         check(!stopping) { "VPN service is stopping" }
         check(prepare(this) == null) { "Не получено системное разрешение VPN" }
-        val server = newCommandServer(this, this)
+        val server = Libbox.newCommandServer(this, this)
         commandServer = server
         try {
             server.start()
-            server.startOrReloadService(config, OverrideOptions(false, emptyList(), emptyList()))
+            val override = OverrideOptions().apply {
+                autoRedirect = false
+                includePackage = StringArrayIterator(emptyList())
+                excludePackage = StringArrayIterator(emptyList())
+            }
+            server.startOrReloadService(config, override)
             Log.i(TAG, "sing-box service started")
         } catch (error: Throwable) {
-            runCatching { server.goClose() }
+            runCatching { server.closeService() }
+            runCatching { server.close() }
             commandServer = null
             throw error
         }
@@ -109,12 +126,14 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     @Synchronized
     private fun stopEngine() {
+        if (stopping) return
         stopping = true
+        stopInterfaceMonitor()
         val server = commandServer
         commandServer = null
         if (server != null) {
             runCatching { server.closeService() }.onFailure { Log.w(TAG, "closeService failed", it) }
-            runCatching { server.goClose() }.onFailure { Log.w(TAG, "goClose failed", it) }
+            runCatching { server.close() }.onFailure { Log.w(TAG, "CommandServer close failed", it) }
         }
         runCatching { tunnel?.close() }
         tunnel = null
@@ -134,73 +153,220 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun onBind(intent: Intent): IBinder? = super.onBind(intent)
 
+    // PlatformInterface: Android TUN creation and protection of sing-box sockets.
     override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
+
     override fun autoDetectInterfaceControl(fd: Int) {
         check(protect(fd)) { "Не удалось исключить сокет ядра из VPN-маршрута" }
     }
 
     override fun openTun(options: TunOptions): Int {
         check(prepare(this) == null) { "VPN permission is missing" }
-        val builder = Builder().setSession("RUST VPN").setMtu(options.mtu)
+        val builder = Builder().setSession("RUST VPN").setMtu(options.getMTU())
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
-        for (address in options.inet4Address) builder.addAddress(address.address, address.prefix)
-        for (address in options.inet6Address) builder.addAddress(address.address, address.prefix)
-        if (options.autoRoute) {
-            if (options.dnsMode != DNSModeDisabled) {
-                for (dns in options.dnsServerAddress) builder.addDnsServer(dns)
+
+        addPrefixes(options.getInet4Address(), builder, isRoute = false)
+        addPrefixes(options.getInet6Address(), builder, isRoute = false)
+
+        if (options.getAutoRoute()) {
+            val dnsServers = options.getDNSServerAddress()
+            while (dnsServers.hasNext()) builder.addDnsServer(dnsServers.next())
+
+            addPrefixes(options.getInet4RouteRange(), builder, isRoute = true)
+            addPrefixes(options.getInet6RouteRange(), builder, isRoute = true)
+
+            val include = options.getIncludePackage()
+            while (include.hasNext()) {
+                val packageName = include.next()
+                try {
+                    builder.addAllowedApplication(packageName)
+                } catch (_: PackageManager.NameNotFoundException) {
+                    Log.w(TAG, "Package not found for VPN allow-list: $packageName")
+                }
             }
-            for (route in options.inet4RouteRange) builder.addRoute(route.address, route.prefix)
-            for (route in options.inet6RouteRange) builder.addRoute(route.address, route.prefix)
+            val exclude = options.getExcludePackage()
+            while (exclude.hasNext()) {
+                val packageName = exclude.next()
+                try {
+                    builder.addDisallowedApplication(packageName)
+                } catch (_: PackageManager.NameNotFoundException) {
+                    Log.w(TAG, "Package not found for VPN deny-list: $packageName")
+                }
+            }
         }
+
+        if (options.isHTTPProxyEnabled() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val bypass = mutableListOf<String>()
+            val iterator = options.getHTTPProxyBypassDomain()
+            while (iterator.hasNext()) bypass += iterator.next()
+            builder.setHttpProxy(
+                android.net.ProxyInfo.buildDirectProxy(
+                    options.getHTTPProxyServer(),
+                    options.getHTTPProxyServerPort(),
+                    bypass
+                )
+            )
+        }
+
         val descriptor = builder.establish() ?: error("Android не создал VPN-интерфейс")
         tunnel?.close()
         tunnel = descriptor
         return descriptor.fd
     }
 
-    override fun findConnectionOwner(
-        ipProtocol: Int, sourceAddress: String, sourcePort: Int,
-        destinationAddress: String, destinationPort: Int
-    ): ConnectionOwner = ConnectionOwner(-1, "", "", emptyList(), emptyList())
+    private fun addPrefixes(iterator: RoutePrefixIterator, builder: Builder, isRoute: Boolean) {
+        while (iterator.hasNext()) {
+            val prefix = iterator.next()
+            if (isRoute) builder.addRoute(prefix.address(), prefix.prefix())
+            else builder.addAddress(prefix.address(), prefix.prefix())
+        }
+    }
 
-    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListenerRef?) {}
-    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListenerRef?) { listener?.close() }
-    override fun getInterfaces(): List<NetworkInterface> = emptyList()
+    override fun findConnectionOwner(
+        ipProtocol: Int,
+        sourceAddress: String,
+        sourcePort: Int,
+        destinationAddress: String,
+        destinationPort: Int
+    ): ConnectionOwner {
+        val uid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                connectivity.getConnectionOwnerUid(
+                    ipProtocol,
+                    InetSocketAddress(sourceAddress, sourcePort),
+                    InetSocketAddress(destinationAddress, destinationPort)
+                )
+            }.getOrDefault(-1)
+        } else -1
+        val packages = if (uid >= 0) packageManager.getPackagesForUid(uid)?.toList().orEmpty() else emptyList()
+        return ConnectionOwner().apply {
+            userId = uid
+            userName = packages.firstOrNull() ?: ""
+            processPath = ""
+            setAndroidPackageNames(StringArrayIterator(packages))
+        }
+    }
+
+    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        stopInterfaceMonitor()
+        interfaceListener = listener
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = publishDefaultInterface(listener, network)
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) =
+                publishDefaultInterface(listener, network)
+        }
+        networkCallback = callback
+        connectivity.registerNetworkCallback(request, callback)
+        connectivity.allNetworks.firstOrNull { network ->
+            connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false &&
+                connectivity.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        }?.let { publishDefaultInterface(listener, it) }
+    }
+
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        if (interfaceListener === listener) stopInterfaceMonitor()
+    }
+
+    private fun publishDefaultInterface(listener: InterfaceUpdateListener, network: Network) {
+        val link = connectivity.getLinkProperties(network) ?: return
+        val name = link.interfaceName ?: return
+        val index = runCatching { JavaNetworkInterface.getByName(name)?.index ?: 0 }.getOrDefault(0)
+        val capabilities = connectivity.getNetworkCapabilities(network)
+        val metered = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
+        runCatching { listener.updateDefaultInterface(name, index, metered, false) }
+            .onFailure { Log.w(TAG, "Default interface update failed", it) }
+    }
+
+    private fun stopInterfaceMonitor() {
+        val callback = networkCallback
+        networkCallback = null
+        interfaceListener = null
+        if (callback != null) runCatching { connectivity.unregisterNetworkCallback(callback) }
+    }
+
+    override fun getInterfaces(): NetworkInterfaceIterator {
+        val result = mutableListOf<BoxNetworkInterface>()
+        val interfaces = runCatching { JavaNetworkInterface.getNetworkInterfaces() }.getOrNull()
+            ?: return NetworkInterfaceArrayIterator(emptyList())
+        while (interfaces.hasMoreElements()) {
+            val iface = interfaces.nextElement()
+            if (iface.isLoopback || !runCatching { iface.isUp }.getOrDefault(false)) continue
+            val addresses = iface.interfaceAddresses.mapNotNull { item ->
+                val host = item.address.hostAddress?.substringBefore('%') ?: return@mapNotNull null
+                "$host/${item.networkPrefixLength}"
+            }
+            val flags = OsConstants.IFF_UP or OsConstants.IFF_RUNNING or
+                (if (iface.isPointToPoint) OsConstants.IFF_POINTOPOINT else 0) or
+                (if (runCatching { iface.supportsMulticast() }.getOrDefault(false)) OsConstants.IFF_MULTICAST else 0)
+            result += BoxNetworkInterface().apply {
+                index = iface.index
+                mtu = runCatching { iface.mtu }.getOrDefault(1500)
+                name = iface.name
+                setAddresses(StringArrayIterator(addresses))
+                this.flags = flags
+                type = 3
+                setDNSServer(StringArrayIterator(emptyList()))
+                setGateway(StringArrayIterator(emptyList()))
+                metered = false
+            }
+        }
+        return NetworkInterfaceArrayIterator(result)
+    }
+
     override fun underNetworkExtension(): Boolean = false
     override fun underAppStore(): Boolean = false
     override fun includeAllNetworks(): Boolean = false
-    override fun readWIFIState(): WIFIState = WIFIState("", "")
-    override fun clearDNSCache() {}
     override fun localDNSTransport(): LocalDNSTransport? = null
-    override fun startNeighborMonitor(listener: NeighborUpdateListenerRef?) {}
-    override fun closeNeighborMonitor(listener: NeighborUpdateListenerRef?) { listener?.close() }
-    override fun registerMyInterface(name: String) {}
+    override fun readWIFIState(): WIFIState? = null
+    override fun clearDNSCache() {}
+    override fun sendNotification(notification: BoxNotification?) {}
+    override fun cancelNotification(identifier: String?, typeID: Int) {}
+    override fun registerMyInterface(name: String?) {}
+
+    override fun startNeighborMonitor(listener: NeighborUpdateListener?) {}
+    override fun closeNeighborMonitor(listener: NeighborUpdateListener?) {}
 
     override fun usePlatformShell(): Boolean = false
-    override fun checkPlatformShell() { error("Platform shell is not available") }
+    override fun checkPlatformShell() { error("Platform shell is not available on Android") }
     override fun openShellSession(
-        user: PlatformUser, command: String, environ: List<String>, term: String, rows: Int, cols: Int
-    ): ShellSession = error("Platform shell is not available")
-    override fun lookupUser(username: String): PlatformUser = error("User lookup is not available")
-    override fun lookupSFTPServer(): String = error("SFTP is not available")
-    override fun readSystemSSHHostKey(): String = error("SSH host key is not available")
-    override fun deviceHostname(): String = Build.MODEL ?: "Android"
+        user: PlatformUser?, command: String?, environ: StringIterator?, term: String?, rows: Int, cols: Int
+    ): ShellSession = error("Platform shell is not available on Android")
+    override fun lookupUser(username: String?): PlatformUser = error("User lookup is not available on Android")
+    override fun lookupSFTPServer(): String = error("SFTP is not available on Android")
+    override fun readSystemSSHHostKey(): String = error("SSH host key is not available on Android")
+    override fun tailscaleHostname(): String = ""
 
     override fun usePlatformBridge(): Boolean = false
-    override fun createBridge(options: BridgeOptions): BridgeSession = error("Platform bridge is not available")
-    override fun usePlatformAutoRedirect(): Boolean = false
-    override fun createAutoRedirect(options: ByteArray, handler: AutoRedirectHandlerRef?): AutoRedirectSession =
-        error("Platform auto-redirect is not available")
+    override fun createBridge(options: BridgeOptions?): BridgeSession = error("Platform bridge is not available")
 
+    // CommandServerHandler callbacks.
     override fun serviceStop() { stopEngine() }
     override fun serviceReload() { Log.w(TAG, "Reload requested without a retained config") }
-    override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus(false, false)
+    override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus().apply {
+        available = false
+        enabled = false
+    }
     override fun setSystemProxyEnabled(enabled: Boolean) {}
     override fun triggerNativeCrash() { Log.e(TAG, "Native crash callback requested") }
     override fun writeDebugMessage(message: String) { Log.d("sing-box", message) }
     override fun connectSSHAgent(): Int = -1
-    override fun sendNotification(notification: BoxNotification) {
-        Log.i(TAG, "Core notification: ${notification.title}")
+
+    private class StringArrayIterator(private val values: List<String>) : StringIterator {
+        private var index = 0
+        override fun len(): Int = values.size
+        override fun hasNext(): Boolean = index < values.size
+        override fun next(): String = values[index++]
     }
-    override fun cancelNotification(identifier: String, typeID: Int) {}
+
+    private class NetworkInterfaceArrayIterator(
+        private val values: List<BoxNetworkInterface>
+    ) : NetworkInterfaceIterator {
+        private var index = 0
+        override fun hasNext(): Boolean = index < values.size
+        override fun next(): BoxNetworkInterface = values[index++]
+    }
 }
