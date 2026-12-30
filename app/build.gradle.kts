@@ -42,5 +42,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+
+    // Native sing-box engine (libbox.aar), distributed for Android via JitPack.
+    implementation("com.github.singbox-libbox:libbox-android:1.14.12")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
