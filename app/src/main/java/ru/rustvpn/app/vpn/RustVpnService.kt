@@ -9,6 +9,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
@@ -37,6 +38,7 @@ import io.nekohasekai.libbox.SystemProxyStatus
 import io.nekohasekai.libbox.TunOptions
 import io.nekohasekai.libbox.WIFIState
 import java.net.InetSocketAddress
+import java.net.InetAddress
 import java.net.NetworkInterface as JavaNetworkInterface
 
 class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
@@ -55,6 +57,7 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private var tunnel: ParcelFileDescriptor? = null
     private var commandServer: CommandServer? = null
+    @Volatile private var activeConfig: String? = null
     private var interfaceListener: InterfaceUpdateListener? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var stopping = false
@@ -125,6 +128,7 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 excludePackage = StringArrayIterator(emptyList())
             }
             server.startOrReloadService(config, override)
+            activeConfig = config
             Log.i(TAG, "sing-box service started")
             publishState(true, "VPN подключён")
         } catch (error: Throwable) {
@@ -140,6 +144,7 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (stopping) return
         stopping = true
         stopInterfaceMonitor()
+        activeConfig = null
         val server = commandServer
         commandServer = null
         if (server != null) {
@@ -186,6 +191,10 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
             addPrefixes(options.getInet4RouteRange(), builder, isRoute = true)
             addPrefixes(options.getInet6RouteRange(), builder, isRoute = true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                addExcludedPrefixes(options.getInet4RouteExcludeAddress(), builder)
+                addExcludedPrefixes(options.getInet6RouteExcludeAddress(), builder)
+            }
 
             val include = options.getIncludePackage()
             while (include.hasNext()) {
@@ -231,6 +240,13 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             val prefix = iterator.next()
             if (isRoute) builder.addRoute(prefix.address(), prefix.prefix())
             else builder.addAddress(prefix.address(), prefix.prefix())
+        }
+    }
+
+    private fun addExcludedPrefixes(iterator: RoutePrefixIterator, builder: Builder) {
+        while (iterator.hasNext()) {
+            val prefix = iterator.next()
+            builder.excludeRoute(IpPrefix(InetAddress.getByName(prefix.address()), prefix.prefix()))
         }
     }
 
@@ -374,8 +390,23 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun createBridge(options: BridgeOptions?): BridgeSession = error("Platform bridge is not available")
 
     // CommandServerHandler callbacks.
-    override fun serviceStop() { stopEngine() }
-    override fun serviceReload() { Log.w(TAG, "Reload requested without a retained config") }
+    override fun serviceStop() {
+        Thread { stopEngine() }.start()
+    }
+    override fun serviceReload() {
+        val config = activeConfig ?: return
+        val server = commandServer ?: return
+        Thread {
+            runCatching {
+                val override = OverrideOptions().apply {
+                    autoRedirect = false
+                    includePackage = StringArrayIterator(emptyList())
+                    excludePackage = StringArrayIterator(emptyList())
+                }
+                server.startOrReloadService(config, override)
+            }.onFailure { Log.e(TAG, "sing-box reload failed", it) }
+        }.start()
+    }
     override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus().apply {
         available = false
         enabled = false
