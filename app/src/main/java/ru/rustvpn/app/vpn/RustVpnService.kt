@@ -301,29 +301,47 @@ class RustVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {
+        val linkByName = connectivity.allNetworks.mapNotNull { network ->
+            val link = connectivity.getLinkProperties(network) ?: return@mapNotNull null
+            val name = link.interfaceName ?: return@mapNotNull null
+            name to (link to connectivity.getNetworkCapabilities(network))
+        }.toMap()
         val result = mutableListOf<BoxNetworkInterface>()
         val interfaces = runCatching { JavaNetworkInterface.getNetworkInterfaces() }.getOrNull()
             ?: return NetworkInterfaceArrayIterator(emptyList())
         while (interfaces.hasMoreElements()) {
             val iface = interfaces.nextElement()
-            if (iface.isLoopback || !runCatching { iface.isUp }.getOrDefault(false)) continue
+            val name = iface.name ?: continue
+            if (name.startsWith("tun") || iface.isLoopback || !runCatching { iface.isUp }.getOrDefault(false)) continue
             val addresses = iface.interfaceAddresses.mapNotNull { item ->
                 val host = item.address.hostAddress?.substringBefore('%') ?: return@mapNotNull null
                 "$host/${item.networkPrefixLength}"
             }
+            val (link, capabilities) = linkByName[name] ?: (null to null)
+            val dnsServers = link?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
+            val gateways = link?.routes
+                ?.filter { it.destination.prefixLength == 0 }
+                ?.mapNotNull { it.gateway?.takeUnless { gateway -> gateway.isAnyLocalAddress }?.hostAddress }
+                .orEmpty()
             val flags = OsConstants.IFF_UP or OsConstants.IFF_RUNNING or
-                (if (iface.isPointToPoint) OsConstants.IFF_POINTOPOINT else 0) or
+                (if (runCatching { iface.isPointToPoint }.getOrDefault(false)) OsConstants.IFF_POINTOPOINT else 0) or
                 (if (runCatching { iface.supportsMulticast() }.getOrDefault(false)) OsConstants.IFF_MULTICAST else 0)
+            val type = when {
+                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> Libbox.InterfaceTypeWIFI
+                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> Libbox.InterfaceTypeCellular
+                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> Libbox.InterfaceTypeEthernet
+                else -> Libbox.InterfaceTypeOther
+            }
             result += BoxNetworkInterface().apply {
                 index = iface.index
                 mtu = runCatching { iface.mtu }.getOrDefault(1500)
-                name = iface.name
+                this.name = name
                 setAddresses(StringArrayIterator(addresses))
                 this.flags = flags
-                type = 3
-                setDNSServer(StringArrayIterator(emptyList()))
-                setGateway(StringArrayIterator(emptyList()))
-                metered = false
+                this.type = type
+                setDNSServer(StringArrayIterator(dnsServers))
+                setGateway(StringArrayIterator(gateways))
+                metered = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
             }
         }
         return NetworkInterfaceArrayIterator(result)
