@@ -55,6 +55,88 @@ object ProfileStore {
         return all
     }
 
+    fun toSingBoxConfig(profile: ServerProfile): String {
+        require(profile.protocol == "VLESS") {
+            "На этом этапе подключение включено для VLESS. Остальные протоколы уже импортируются, их преобразователи добавлю следующим этапом."
+        }
+        val uri = Uri.parse(profile.rawConfig)
+        val uuid = uri.userInfo?.substringBefore(':')?.takeIf { it.isNotBlank() }
+            ?: error("В ссылке VLESS отсутствует UUID")
+        val host = uri.host ?: error("В ссылке VLESS отсутствует адрес сервера")
+        val port = if (uri.port > 0) uri.port else 443
+        val query = uri.queryParameterNames.associateWith { uri.getQueryParameter(it).orEmpty() }
+        val outbound = JSONObject().apply {
+            put("type", "vless")
+            put("tag", "proxy")
+            put("server", host)
+            put("server_port", port)
+            put("uuid", uuid)
+            query["flow"]?.takeIf { it.isNotBlank() }?.let { put("flow", it) }
+            val security = query["security"].orEmpty()
+            if (security != "none") {
+                put("tls", JSONObject().apply {
+                    put("enabled", true)
+                    query["sni"]?.takeIf { it.isNotBlank() }?.let { put("server_name", it) }
+                    query["fp"]?.takeIf { it.isNotBlank() }?.let {
+                        put("utls", JSONObject().put("enabled", true).put("fingerprint", it))
+                    }
+                    if (query["allowInsecure"] == "1" || query["insecure"] == "1") put("insecure", true)
+                    if (security == "reality") {
+                        val publicKey = query["pbk"].orEmpty()
+                        require(publicKey.isNotBlank()) { "Для Reality в ссылке отсутствует параметр pbk" }
+                        put("reality", JSONObject().apply {
+                            put("enabled", true)
+                            put("public_key", publicKey)
+                            query["sid"]?.takeIf { it.isNotBlank() }?.let { put("short_id", it) }
+                        })
+                    }
+                })
+            }
+            val transport = query["type"].orEmpty()
+            when (transport) {
+                "ws" -> put("transport", JSONObject().apply {
+                    put("type", "ws")
+                    query["path"]?.takeIf { it.isNotBlank() }?.let { put("path", it) }
+                    query["host"]?.takeIf { it.isNotBlank() }?.let {
+                        put("headers", JSONObject().put("Host", it))
+                    }
+                })
+                "grpc" -> put("transport", JSONObject().apply {
+                    put("type", "grpc")
+                    query["serviceName"]?.takeIf { it.isNotBlank() }?.let { put("service_name", it) }
+                })
+                "httpupgrade" -> put("transport", JSONObject().apply {
+                    put("type", "httpupgrade")
+                    query["path"]?.takeIf { it.isNotBlank() }?.let { put("path", it) }
+                    query["host"]?.takeIf { it.isNotBlank() }?.let { put("host", it) }
+                })
+                "http", "xhttp", "splithttp" -> put("transport", JSONObject().apply {
+                    put("type", if (transport == "http") "http" else "http")
+                    query["path"]?.takeIf { it.isNotBlank() }?.let { put("path", it) }
+                    query["host"]?.takeIf { it.isNotBlank() }?.let { put("host", it) }
+                })
+            }
+        }
+        return JSONObject().apply {
+            put("log", JSONObject().put("level", "info"))
+            put("inbounds", JSONArray().put(JSONObject().apply {
+                put("type", "tun")
+                put("tag", "tun-in")
+                put("interface_name", "tun0")
+                put("inet4_address", JSONArray().put("172.19.0.1/30"))
+                put("mtu", 9000)
+                put("auto_route", true)
+                put("strict_route", true)
+                put("stack", "system")
+            }))
+            put("outbounds", JSONArray()
+                .put(outbound)
+                .put(JSONObject().put("type", "direct").put("tag", "direct"))
+                .put(JSONObject().put("type", "block").put("tag", "block")))
+            put("route", JSONObject().put("final", "proxy").put("auto_detect_interface", true))
+        }.toString()
+    }
+
     private fun parse(input: String): List<ServerProfile> {
         val text = input.trim()
         require(text.isNotEmpty()) { "Вставь ссылку или подписку" }
