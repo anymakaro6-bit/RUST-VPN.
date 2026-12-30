@@ -72,11 +72,15 @@ object ProfileStore {
             put("server_port", port)
             put("uuid", uuid)
             query["flow"]?.takeIf { it.isNotBlank() }?.let { put("flow", it) }
+            query["packetEncoding"]?.takeIf { it.isNotBlank() }?.let { put("packet_encoding", it) }
             val security = query["security"].orEmpty()
             if (security != "none") {
                 put("tls", JSONObject().apply {
                     put("enabled", true)
-                    query["sni"]?.takeIf { it.isNotBlank() }?.let { put("server_name", it) }
+                    put("server_name", query["sni"]?.takeIf { it.isNotBlank() } ?: host)
+                    query["alpn"]?.takeIf { it.isNotBlank() }?.let { value ->
+                        put("alpn", JSONArray().apply { value.split(',').map(String::trim).filter(String::isNotEmpty).forEach(::put) })
+                    }
                     query["fp"]?.takeIf { it.isNotBlank() }?.let {
                         put("utls", JSONObject().put("enabled", true).put("fingerprint", it))
                     }
@@ -110,15 +114,29 @@ object ProfileStore {
                     query["path"]?.takeIf { it.isNotBlank() }?.let { put("path", it) }
                     query["host"]?.takeIf { it.isNotBlank() }?.let { put("host", it) }
                 })
-                "http", "xhttp", "splithttp" -> put("transport", JSONObject().apply {
-                    put("type", if (transport == "http") "http" else "http")
+                "http" -> put("transport", JSONObject().apply {
+                    put("type", "http")
                     query["path"]?.takeIf { it.isNotBlank() }?.let { put("path", it) }
-                    query["host"]?.takeIf { it.isNotBlank() }?.let { put("host", it) }
+                    query["host"]?.takeIf { it.isNotBlank() }?.let { hostValue ->
+                        put("host", JSONArray().put(hostValue))
+                    }
                 })
+                "tcp", "" -> Unit
+                "xhttp", "splithttp" -> error("Транспорт XHTTP пока не подключён к используемому ядру")
+                else -> error("Неизвестный транспорт VLESS: $transport")
             }
         }
         return JSONObject().apply {
             put("log", JSONObject().put("level", "info"))
+            put("dns", JSONObject().apply {
+                put("servers", JSONArray().put(JSONObject().apply {
+                    put("tag", "dns-direct")
+                    put("address", "tls://1.1.1.1")
+                    put("detour", "direct")
+                }))
+                put("final", "dns-direct")
+                put("strategy", "prefer_ipv4")
+            })
             put("inbounds", JSONArray().put(JSONObject().apply {
                 put("type", "tun")
                 put("tag", "tun-in")
