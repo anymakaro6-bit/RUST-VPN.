@@ -28,19 +28,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
-      - name: Inspect libbox Java API
-        run: |
-          gradle :app:dependencies --configuration debugCompileClasspath >/dev/null
-          AAR="$(find "$HOME/.gradle/caches" -type f -name '*libbox*1.14.12*.aar' | head -n 1)"
-          test -n "$AAR"
-          mkdir -p /tmp/libbox-api
-          unzip -p "$AAR" classes.jar > /tmp/libbox-api/classes.jar
-          echo "AAR=$AAR"
-          jar tf /tmp/libbox-api/classes.jar | grep '^io/nekohasekai/libbox/' | head -n 100
-          for CLASS in Libbox PlatformInterface SetupOptions CommandServer CommandServerHandler OverrideOptions ConnectionOwner SystemProxyStatus TunOptions; do
-            echo "===== $CLASS ====="
-            javap -classpath /tmp/libbox-api/classes.jar "io.nekohasekai.libbox.$CLASS" || true
-          done
       - name: Build debug APK
         run: gradle assembleDebug
       - name: Upload APK
