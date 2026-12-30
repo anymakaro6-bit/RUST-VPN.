@@ -1,9 +1,15 @@
 package ru.rustvpn.app
 
 import android.os.Bundle
+import android.app.Activity
+import android.content.Intent
+import android.net.VpnService
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -39,6 +46,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import ru.rustvpn.app.data.ProfileStore
 import ru.rustvpn.app.data.ServerProfile
+import ru.rustvpn.app.vpn.RustVpnService
+import androidx.core.content.ContextCompat
 
 private val Background = Color(0xFF0B1020)
 private val Panel = Color(0xFF151D31)
@@ -54,7 +63,30 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun RustVpnScreen() {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val activity = context as ComponentActivity
     var profiles by remember { mutableStateOf(ProfileStore.load(context)) }
+    var selectedId by remember { mutableStateOf(profiles.firstOrNull()?.id) }
+    var pendingConfig by remember { mutableStateOf<String?>(null) }
+    var connectionMessage by remember { mutableStateOf("Выбери VLESS-сервер для подключения") }
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val config = pendingConfig
+        pendingConfig = null
+        if (result.resultCode == Activity.RESULT_OK && config != null) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, RustVpnService::class.java).apply {
+                    action = RustVpnService.ACTION_START
+                    putExtra(RustVpnService.EXTRA_CONFIG, config)
+                }
+            )
+            connectionMessage = "Команда запуска отправлена ядру"
+        } else {
+            connectionMessage = "Разрешение VPN не предоставлено"
+        }
+    }
+    val selectedProfile = profiles.firstOrNull { it.id == selectedId }
     var showImport by remember { mutableStateOf(false) }
     var importText by remember { mutableStateOf("") }
     var importError by remember { mutableStateOf<String?>(null) }
@@ -89,12 +121,48 @@ private fun RustVpnScreen() {
                                 modifier = Modifier.padding(28.dp), tint = Accent)
                         }
                         Spacer(Modifier.height(16.dp))
-                        Text("Сетевое ядро подключается на следующем этапе",
+                        Text(connectionMessage,
                             color = Color(0xFFADB8CC), style = MaterialTheme.typography.bodyMedium)
                         Spacer(Modifier.height(18.dp))
-                        Button(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {
-                            Text("Подключиться")
-                        }
+                        Button(
+                            onClick = {
+                                val profile = selectedProfile
+                                if (profile == null) {
+                                    connectionMessage = "Сначала выбери сервер"
+                                } else {
+                                    runCatching { ProfileStore.toSingBoxConfig(profile) }
+                                        .onSuccess { config ->
+                                            val permissionIntent = VpnService.prepare(activity)
+                                            if (permissionIntent != null) {
+                                                pendingConfig = config
+                                                vpnPermissionLauncher.launch(permissionIntent)
+                                            } else {
+                                                ContextCompat.startForegroundService(
+                                                    context,
+                                                    Intent(context, RustVpnService::class.java).apply {
+                                                        action = RustVpnService.ACTION_START
+                                                        putExtra(RustVpnService.EXTRA_CONFIG, config)
+                                                    }
+                                                )
+                                                connectionMessage = "Команда запуска отправлена ядру"
+                                            }
+                                        }
+                                        .onFailure { connectionMessage = it.message ?: "Ошибка конфигурации" }
+                                }
+                            },
+                            enabled = selectedProfile?.protocol == "VLESS",
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Подключиться") }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = {
+                                context.startService(Intent(context, RustVpnService::class.java).apply {
+                                    action = RustVpnService.ACTION_STOP
+                                })
+                                connectionMessage = "Команда отключения отправлена"
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Отключить VPN") }
                     }
                 }
                 Spacer(Modifier.height(20.dp))
@@ -115,7 +183,11 @@ private fun RustVpnScreen() {
                         } else {
                             LazyColumn(modifier = Modifier.height(180.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(profiles, key = { it.id }) { profile ->
-                                    ProfileRow(profile)
+                                    ProfileRow(
+                                        profile,
+                                        selected = profile.id == selectedId,
+                                        onClick = { selectedId = profile.id }
+                                    )
                                 }
                             }
                         }
@@ -158,6 +230,7 @@ private fun RustVpnScreen() {
                 TextButton(onClick = {
                     try {
                         profiles = ProfileStore.add(context, importText)
+                        if (selectedId == null) selectedId = profiles.firstOrNull()?.id
                         importText = ""
                         importError = null
                         showImport = false
@@ -172,9 +245,13 @@ private fun RustVpnScreen() {
 }
 
 @Composable
-private fun ProfileRow(profile: ServerProfile) {
+private fun ProfileRow(profile: ServerProfile, selected: Boolean, onClick: () -> Unit) {
     Column(
-        modifier = Modifier.fillMaxWidth().background(Color(0xFF202B42), RoundedCornerShape(12.dp)).padding(12.dp)
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (selected) Color(0xFF30445B) else Color(0xFF202B42), RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(12.dp)
     ) {
         Text(profile.name, color = Color.White, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(3.dp))
