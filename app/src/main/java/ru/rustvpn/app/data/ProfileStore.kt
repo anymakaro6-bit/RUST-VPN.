@@ -3,6 +3,7 @@ package ru.rustvpn.app.data
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
+import io.nekohasekai.libbox.Libbox
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
@@ -128,7 +129,7 @@ object ProfileStore {
                 else -> error("Неизвестный транспорт VLESS: $transport")
             }
         }
-        return JSONObject().apply {
+        val config = JSONObject().apply {
             put("log", JSONObject().put("level", "info"))
             put("dns", JSONObject().apply {
                 put("servers", JSONArray().put(JSONObject().apply {
@@ -155,6 +156,8 @@ object ProfileStore {
                 .put(JSONObject().put("type", "block").put("tag", "block")))
             put("route", JSONObject().put("final", "proxy").put("auto_detect_interface", true))
         }.toString()
+        Libbox.checkConfig(config)
+        return config
     }
 
     private fun parse(input: String): List<ServerProfile> {
