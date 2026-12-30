@@ -75,7 +75,7 @@ object ProfileStore {
             query["flow"]?.takeIf { it.isNotBlank() }?.let { put("flow", it) }
             query["packetEncoding"]?.takeIf { it.isNotBlank() }?.let { put("packet_encoding", it) }
             val security = query["security"].orEmpty()
-            if (security != "none") {
+            if (security.isNotBlank() && security != "none") {
                 put("tls", JSONObject().apply {
                     put("enabled", true)
                     put("server_name", query["sni"]?.takeIf { it.isNotBlank() } ?: host)
