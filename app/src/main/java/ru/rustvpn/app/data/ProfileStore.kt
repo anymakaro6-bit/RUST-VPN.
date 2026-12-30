@@ -79,7 +79,9 @@ object ProfileStore {
                     put("enabled", true)
                     put("server_name", query["sni"]?.takeIf { it.isNotBlank() } ?: host)
                     query["alpn"]?.takeIf { it.isNotBlank() }?.let { value ->
-                        put("alpn", JSONArray().apply { value.split(',').map(String::trim).filter(String::isNotEmpty).forEach(::put) })
+                        put("alpn", JSONArray().apply {
+                            value.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { item -> put(item) }
+                        })
                     }
                     query["fp"]?.takeIf { it.isNotBlank() }?.let {
                         put("utls", JSONObject().put("enabled", true).put("fingerprint", it))
